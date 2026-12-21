@@ -16,8 +16,8 @@
 // writing anything (never writes bytes of the wrong ISA).
 
 var SYMBOL_SUBSTRING = "ssl_crypto_x509_session_verify_cert_chain";
-// arm64: mov w0, #1 ; ret
-var BYPASS_ARM64 = [0x20, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
+// arm64: bti c ; mov w0, #1 ; ret (bti c is a NOP on pre-ARMv8.5 CPUs)
+var BYPASS_ARM64 = [0x5f, 0x24, 0x03, 0xd5, 0x20, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
 // arm (thumb): movs r0, #1 ; bx lr
 var BYPASS_ARM = [0x01, 0x20, 0x70, 0x47];
 // x64: mov eax, 1 ; ret

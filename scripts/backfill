@@ -4,7 +4,7 @@
 #
 # Usage: scripts/backfill '<hash> <hash> ...' [extra local-release flags]
 #   scripts/backfill '78da37fed6bf1489361a312568249f3f ace654289f5abc240509fc941453ebc5' --v3-only
-#   scripts/backfill '3c9c63bc42bff27a9fd51d020f3771ec' --shorebird --base af7e796e161ae0bb1ff0758c71a7105418bd9ded
+#   scripts/backfill 'bacd4a5fb1158f441d2e45001535fd73 a2ffea6eec266faca76dbc12044af2d7' --shorebird
 set -euo pipefail
 [[ $# -ge 1 ]] || { echo "Usage: $0 '<hash> <hash> ...' [local-release flags]" >&2; exit 1; }
 

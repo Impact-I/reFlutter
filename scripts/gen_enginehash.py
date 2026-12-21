@@ -252,10 +252,38 @@ def main_shorebird(args):
     row_of_version = load_seed_rows([out_path])
     known_hashes = {row[1] for row in row_of_version.values()}
 
-    # rows are keyed sb-<rev> (the hash column is what lookups match on)
-    engine_of_row = {row[0]: rev for rev, row in ((v[0], v) for v in row_of_version.values())}
-    todo = [rev for rev in revisions if "sb-" + rev not in row_of_version]
+    # Cache already-inspected Shorebird revisions (duplicate-hash or unresolved)
+    # under tmp/ so incremental runs only fetch genuinely new bucket revisions.
+    repo_root = os.path.dirname(SCRIPT_DIR)
+    tmp_dir = os.path.join(repo_root, "tmp")
+    cache_path = os.path.join(tmp_dir, "enginehash_sb_seen.json")
+    seen_cache = {}
+    if not args.no_cache and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r") as f:
+                seen_cache = json.load(f)
+        except (OSError, ValueError):
+            seen_cache = {}
 
+    todo = [
+        rev
+        for rev in revisions
+        if "sb-" + rev not in row_of_version and rev not in seen_cache
+    ]
+    cached_skipped = sum(
+        1
+        for rev in revisions
+        if "sb-" + rev not in row_of_version and rev in seen_cache
+    )
+    if cached_skipped:
+        print(
+            "[i] {} cached revisions skipped, {} new revisions to inspect".format(
+                cached_skipped, len(todo)
+            ),
+            flush=True,
+        )
+
+    fetched = {}
     misses = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = {
@@ -269,19 +297,42 @@ def main_shorebird(args):
                 result = future.result()
             except requests.RequestException as error:
                 print("[!] download failed for engine {}: {}".format(rev, error), flush=True)
+                # Do not cache transient network failures so the next run retries them.
+                continue
             if result:
-                snapshot_hash, dart_version = result
-                if snapshot_hash and snapshot_hash not in known_hashes:
-                    known_hashes.add(snapshot_hash)
-                    row_of_version["sb-" + rev] = (rev, snapshot_hash, dart_version)
+                fetched[rev] = result
             else:
                 misses.append(rev)
+                seen_cache[rev] = None
             print(
                 "[fetch] {}/{} engine {}... -> {}".format(
                     done, len(todo), rev[:12], result[0] if result else None
                 ),
                 flush=True,
             )
+
+    def _dart_key(ver_str):
+        m = re.match(r"(\d+)\.(\d+)\.(\d+)", ver_str or "")
+        return tuple(int(p) for p in m.groups()) if m else (0, 0, 0)
+
+    # Deduplicate deterministically: highest Dart version first, then rev descending.
+    for rev, (snapshot_hash, dart_version) in sorted(
+        fetched.items(),
+        key=lambda item: (_dart_key(item[1][1]), item[0]),
+        reverse=True,
+    ):
+        if snapshot_hash and snapshot_hash not in known_hashes:
+            known_hashes.add(snapshot_hash)
+            row_of_version["sb-" + rev] = (rev, snapshot_hash, dart_version)
+        seen_cache[rev] = snapshot_hash
+
+    try:
+        os.makedirs(tmp_dir, exist_ok=True)
+        with open(cache_path + ".part", "w") as f:
+            json.dump(seen_cache, f, sort_keys=True)
+        os.replace(cache_path + ".part", cache_path)
+    except OSError:
+        pass
 
     partial_path = out_path + ".part"
     written = 0
@@ -332,6 +383,11 @@ def main():
         help="collect Shorebird engine hashes from the shorebirdtech/flutter "
         "release tags and Shorebird's public artifact bucket "
         "(writes enginehash_sb.csv)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="ignore cached Shorebird seen-revisions file and rescan all bucket revisions",
     )
     args = parser.parse_args()
 

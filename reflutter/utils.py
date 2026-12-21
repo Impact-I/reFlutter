@@ -15,10 +15,11 @@ SHOREBIRD_ARTIFACT_URL = (
     "https://storage.googleapis.com/download.shorebird.dev/flutter_infra_release"
     "/flutter/{engine}/{artifact}/artifacts.zip"
 )
-# arm64: mov w0, #1 ; ret  - makes boringssl's certificate-chain
+# arm64: bti c ; mov w0, #1 ; ret  - makes boringssl's certificate-chain
 # verification succeed unconditionally (traffic interception without
-# touching the app's snapshot format)
-VERIFY_BYPASS_ARM64 = bytes.fromhex("20008052" "c0035fd6")
+# touching the app's snapshot format). Leading bti c is a HINT-space NOP
+# on pre-ARMv8.5 CPUs and a valid indirect-call landing pad on BTI CPUs.
+VERIFY_BYPASS_ARM64 = bytes.fromhex("5f2403d5" "20008052" "c0035fd6")
 # arm32 (thumb): movs r0, #1 ; bx lr
 VERIFY_BYPASS_ARM32 = bytes.fromhex("0120" "7047")
 # x86-64: mov eax, 1 ; ret
@@ -225,7 +226,7 @@ def patch_engine_verify_macho(data: bytes, dsym: bytes = None) -> bytes:
             )
         off = vaddr_to_off(n_value)
         out = bytearray(slice_data)
-        out[off : off + 8] = VERIFY_BYPASS_ARM64
+        out[off : off + len(VERIFY_BYPASS_ARM64)] = VERIFY_BYPASS_ARM64
         return bytes(out)
 
     magic_be = struct.unpack_from(">I", data, 0)[0]
@@ -239,6 +240,32 @@ def patch_engine_verify_macho(data: bytes, dsym: bytes = None) -> bytes:
                 out[offset : offset + size] = patch_thin(data[offset : offset + size])
         return bytes(out)
     return patch_thin(data)
+
+
+def _urlopen_with_retry(url: str, attempts: int = 3, timeout: int = 60) -> bytes:
+    """Download URL bytes with retries on transient stream drops (e.g. GCS IncompleteRead)."""
+    import time
+    from http.client import IncompleteRead
+    from urllib.error import HTTPError, URLError
+
+    last_err = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urlopen(url, timeout=timeout) as resp:
+                data = resp.read()
+                expected = resp.headers.get("Content-Length")
+                if expected is not None and len(data) != int(expected):
+                    raise IncompleteRead(data, int(expected) - len(data))
+                return data
+        except HTTPError as err:
+            if err.code in (400, 401, 403, 404, 410):
+                raise
+            last_err = err
+        except (IncompleteRead, URLError, TimeoutError, OSError) as err:
+            last_err = err
+        if attempt < attempts:
+            time.sleep(min(2 * attempt, 10))
+    raise last_err
 
 
 def fetch_shorebird_engine(engine_commit: str, dest_path: str, arch: str):
@@ -257,7 +284,7 @@ def fetch_shorebird_engine(engine_commit: str, dest_path: str, arch: str):
     url = SHOREBIRD_ARTIFACT_URL.format(
         engine=engine_commit, artifact=artifacts[arch]
     )
-    raw = urlopen(url).read()
+    raw = _urlopen_with_retry(url)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         names = archive.namelist()
         if arch == "ios":
@@ -277,12 +304,12 @@ def fetch_shorebird_engine(engine_commit: str, dest_path: str, arch: str):
 
             # shipped iOS frameworks are stripped of local symbols; the dSYM
             # of the same build carries the exact addresses. The bucket serves
-            # two naming schemes across eras - try both.
+            # two naming schemes across eras - try modern first, then legacy.
             dsym = None
-            for dsym_name in ("Flutter.dSYM.zip", "Flutter.framework.dSYM.zip"):
+            for dsym_name in ("Flutter.framework.dSYM.zip", "Flutter.dSYM.zip"):
                 dsym_url = url.replace("artifacts.zip", dsym_name)
                 try:
-                    dsym_raw = urlopen(dsym_url).read()
+                    dsym_raw = _urlopen_with_retry(dsym_url)
                     with zipfile.ZipFile(io.BytesIO(dsym_raw)) as dzip:
                         dwarf = next(
                             n
@@ -744,10 +771,11 @@ def get_network_lib(
     engine_commit: str = "",
 ):
     if shorebird:
-        # Shorebird apps cannot use our engines (their snapshot format needs
-        # their private Dart fork's loader). Instead we take Shorebird's own
-        # engine artifact from their public bucket and patch boringssl's
-        # certificate-chain verification to succeed unconditionally.
+        # Shorebird apps cannot use vanilla-built engines (their snapshot format
+        # needs their private Dart fork's loader). Prefer our pre-patched
+        # GitHub Release assets (*-v2-sb-<hash>) when available; otherwise fall
+        # back to downloading and patching Shorebird's own official artifact on
+        # the fly from their public bucket.
         if patch_dump:
             print(
                 "\n[!] Dump mode (-p) is not available for Shorebird apps via engine "
@@ -765,6 +793,18 @@ def get_network_lib(
             (libapp_x64, "libflutter_x64.so", "x64"),
         ):
             if len(tup[1]) != 0:
+                gh_url = (
+                    "https://github.com/Impact-I/reFlutter/releases/download/android-v2-sb-"
+                    + tup[1]
+                    + "/"
+                    + lib
+                )
+                try:
+                    urlretrieve(gh_url, lib)
+                    print("[*] Shorebird: downloaded pre-patched engine (" + arch + ")")
+                    continue
+                except Exception:
+                    not_except(lib)
                 try:
                     print("[*] Shorebird: fetching + patching engine (" + arch + ") ...")
                     fetch_shorebird_engine(engine_commit, lib, arch)
@@ -776,13 +816,23 @@ def get_network_lib(
                         + repr(error)
                     )
         if len(libapp_ios[1]) != 0:
+            gh_url = (
+                "https://github.com/Impact-I/reFlutter/releases/download/ios-v2-sb-"
+                + libapp_ios[1]
+                + "/Flutter"
+            )
             try:
-                print("[*] Shorebird: fetching + patching engine (iOS) ...")
-                fetch_shorebird_engine(engine_commit, "Flutter", "ios")
-            except Exception as error:
-                print(
-                    "[!] Shorebird iOS engine patching failed: " + repr(error)
-                )
+                urlretrieve(gh_url, "Flutter")
+                print("[*] Shorebird: downloaded pre-patched engine (iOS)")
+            except Exception:
+                not_except("Flutter")
+                try:
+                    print("[*] Shorebird: fetching + patching engine (iOS) ...")
+                    fetch_shorebird_engine(engine_commit, "Flutter", "ios")
+                except Exception as error:
+                    print(
+                        "[!] Shorebird iOS engine patching failed: " + repr(error)
+                    )
         return
 
     verUrl = "v3-" if patch_dump else "v2-"
