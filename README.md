@@ -55,7 +55,21 @@ Sign and align the APK — [uber-apk-signer](https://github.com/patrickfav/uber-
 java -jar uber-apk-signer.jar --allowResign -a release.RE.apk
 ```
 
-For an IPA, sign and install the result as usual; the tool prints a reminder.
+For an IPA, sign **every** embedded framework (`Flutter.framework` and
+`App.framework`, with the same identity) before signing the `.app` bundle —
+`codesign --deep` does not descend into iOS `Frameworks/`, and an unsigned or
+mismatched `App.framework` causes a startup crash in `flutter::Shell::Create`:
+
+```bash
+unzip release.RE.ipa -d resign_tmp
+for fw in resign_tmp/Payload/*.app/Frameworks/*.framework; do
+  codesign -f -s "<IDENTITY>" "$fw"
+done
+codesign -f -s "<IDENTITY>" resign_tmp/Payload/*.app
+(cd resign_tmp && zip -qry ../release.RE.signed.ipa Payload)
+```
+
+(Or use a signer such as Sideloadly / AltStore / Apple Configurator that signs all embedded frameworks.)
 
 Options:
 

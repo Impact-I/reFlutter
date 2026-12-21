@@ -359,6 +359,121 @@ def replace_file_text(fname, textOrig, textReplace):
         pass
 
 
+def macho_is_encrypted(path: str) -> bool:
+    """Return True if a thin or fat Mach-O carries LC_ENCRYPTION_INFO[_64] with cryptid != 0."""
+    import struct
+
+    def _slice_encrypted(data: bytes) -> bool:
+        if len(data) < 32:
+            return False
+        magic = struct.unpack_from("<I", data, 0)[0]
+        if magic == 0xFEEDFACF:  # MH_MAGIC_64
+            ncmds = struct.unpack_from("<I", data, 16)[0]
+            off = 32
+        elif magic == 0xFEEDFACE:  # MH_MAGIC
+            ncmds = struct.unpack_from("<I", data, 16)[0]
+            off = 28
+        else:
+            return False
+        for _ in range(ncmds):
+            if off + 8 > len(data):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", data, off)
+            if cmdsize < 8 or off + cmdsize > len(data):
+                break
+            if cmd in (0x21, 0x2C) and off + 20 <= len(data):
+                cryptid = struct.unpack_from("<I", data, off + 16)[0]
+                if cryptid != 0:
+                    return True
+            off += cmdsize
+        return False
+
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return False
+    if len(head) < 8:
+        return False
+    magic_be = struct.unpack_from(">I", head, 0)[0]
+    if magic_be == 0xCAFEBABE:  # FAT_MAGIC
+        nfat = struct.unpack_from(">I", head, 4)[0]
+        try:
+            with open(path, "rb") as f:
+                for i in range(nfat):
+                    b = 8 + i * 20
+                    if b + 20 > len(head):
+                        break
+                    _, _, offset, size, _ = struct.unpack_from(">IIIII", head, b)
+                    f.seek(offset)
+                    if _slice_encrypted(f.read(min(size, 65536))):
+                        return True
+        except OSError:
+            return False
+        return False
+    return _slice_encrypted(head)
+
+
+def repack_archive(
+    src_path: str,
+    dst_path: str,
+    replacements: dict,
+    remove_prefixes: tuple = (),
+    zip_stored: bool = False,
+):
+    """Repack an IPA/APK directly from src_path into dst_path, preserving every
+    unmodified ZipInfo verbatim (Unix 0755 permissions, zip symlinks 0120777,
+    compression types, timestamps) while swapping only `replacements`."""
+    written = set()
+    with zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(
+        dst_path, "w", zipfile.ZIP_DEFLATED
+    ) as zout:
+        for info in zin.infolist():
+            name = info.filename
+            if any(name.startswith(pref) for pref in remove_prefixes):
+                continue
+            if name in replacements:
+                local_path = replacements[name]
+                with open(local_path, "rb") as f:
+                    data = f.read()
+                new_info = zipfile.ZipInfo(name, date_time=info.date_time)
+                new_info.create_system = info.create_system
+                new_info.external_attr = info.external_attr
+                new_info.extra = info.extra
+                if name.endswith("Flutter.framework/Flutter"):
+                    # Guarantee executable bits (0755) on the swapped iOS framework binary
+                    new_info.create_system = 3
+                    new_info.external_attr = (new_info.external_attr & 0xFFFF) | (
+                        0o100755 << 16
+                    )
+                if (name.endswith(".so") and zip_stored) or name.endswith(
+                    "resources.arsc"
+                ):
+                    compress = zipfile.ZIP_STORED
+                else:
+                    compress = info.compress_type
+                zout.writestr(new_info, data, compress_type=compress)
+                written.add(name)
+            else:
+                zout.writestr(info, zin.read(name), compress_type=info.compress_type)
+        for name, local_path in replacements.items():
+            if name in written:
+                continue
+            with open(local_path, "rb") as f:
+                data = f.read()
+            new_info = zipfile.ZipInfo(name)
+            if name.endswith("Flutter.framework/Flutter"):
+                new_info.create_system = 3
+                new_info.external_attr = 0o100755 << 16
+            compress = (
+                zipfile.ZIP_STORED
+                if (name.endswith(".so") and zip_stored)
+                or name.endswith("resources.arsc")
+                else zipfile.ZIP_DEFLATED
+            )
+            zout.writestr(new_info, data, compress_type=compress)
+
+
 def zip_dir(path: str, ziph: zipfile.ZipFile, zip_stored: bool):
     for root, _, files in os.walk(path):
         for file in files:
@@ -590,6 +705,7 @@ def replace_flutter_lib(
     patch_dump: bool,
     no_interact: bool = False,
     shorebird: bool = False,
+    source_archive: str | None = None,
 ):
     flutter_version_index, engine_commit, shorebird = check_libapp_hash(
         libapp_hash, shorebird
@@ -664,58 +780,104 @@ def replace_flutter_lib(
                 + ", ".join(missing_variants)
                 + " - those variants keep the ORIGINAL engine in the repacked package.\n"
             )
-        try:
-            shutil.move(
-                "Flutter",
-                join(
-                    "release",
+        if source_archive and os.path.exists(source_archive):
+            replacements = {}
+            remove_prefixes = []
+            if len(libapp_ios[1]) != 0 and os.path.exists("Flutter"):
+                flutter_target = (
                     libapp_ios[0]
                     .replace("App.framework/App", "Flutter.framework/Flutter")
                     .replace(
                         "FlutterApp.framework/FlutterApp", "Flutter.framework/Flutter"
-                    ),
-                ),
+                    )
+                )
+                replacements[flutter_target] = "Flutter"
+                if flutter_target.endswith("/Flutter"):
+                    remove_prefixes.append(
+                        flutter_target[: -len("Flutter")] + "_CodeSignature/"
+                    )
+            for tup, lib in (
+                (libapp_arm64, "libflutter_arm64.so"),
+                (libapp_arm, "libflutter_arm.so"),
+                (libapp_x64, "libflutter_x64.so"),
+                (libapp_x86, "libflutter_x86.so"),
+            ):
+                if len(tup[1]) != 0 and os.path.exists(lib):
+                    replacements[tup[0].replace("libapp.so", "libflutter.so")] = lib
+            repack_archive(
+                source_archive,
+                "release.RE.zip",
+                replacements,
+                tuple(remove_prefixes),
+                zip_stored,
             )
-        except Exception:
-            pass
-        try:
-            shutil.move(
+            for lib in (
+                "Flutter",
                 "libflutter_arm64.so",
-                join("release", libapp_arm64[0].replace("libapp.so", "libflutter.so")),
-            )
-        except Exception:
-            pass
-        try:
-            shutil.move(
                 "libflutter_arm.so",
-                join("release", libapp_arm[0].replace("libapp.so", "libflutter.so")),
-            )
-        except Exception:
-            pass
-        try:
-            shutil.move(
                 "libflutter_x64.so",
-                join("release", libapp_x64[0].replace("libapp.so", "libflutter.so")),
-            )
-        except Exception:
-            pass
-        try:
-            shutil.move(
                 "libflutter_x86.so",
-                join("release", libapp_x86[0].replace("libapp.so", "libflutter.so")),
-            )
-        except Exception:
-            pass
+            ):
+                not_except(lib)
+        else:
+            try:
+                shutil.move(
+                    "Flutter",
+                    join(
+                        "release",
+                        libapp_ios[0]
+                        .replace("App.framework/App", "Flutter.framework/Flutter")
+                        .replace(
+                            "FlutterApp.framework/FlutterApp", "Flutter.framework/Flutter"
+                        ),
+                    ),
+                )
+            except Exception:
+                pass
+            try:
+                shutil.move(
+                    "libflutter_arm64.so",
+                    join("release", libapp_arm64[0].replace("libapp.so", "libflutter.so")),
+                )
+            except Exception:
+                pass
+            try:
+                shutil.move(
+                    "libflutter_arm.so",
+                    join("release", libapp_arm[0].replace("libapp.so", "libflutter.so")),
+                )
+            except Exception:
+                pass
+            try:
+                shutil.move(
+                    "libflutter_x64.so",
+                    join("release", libapp_x64[0].replace("libapp.so", "libflutter.so")),
+                )
+            except Exception:
+                pass
+            try:
+                shutil.move(
+                    "libflutter_x86.so",
+                    join("release", libapp_x86[0].replace("libapp.so", "libflutter.so")),
+                )
+            except Exception:
+                pass
 
-        zipf = zipfile.ZipFile("release.RE.zip", "w", zipfile.ZIP_DEFLATED)
-        zip_dir("release/", zipf, zip_stored)
-        zipf.close()
+            zipf = zipfile.ZipFile("release.RE.zip", "w", zipfile.ZIP_DEFLATED)
+            zip_dir("release/", zipf, zip_stored)
+            zipf.close()
         shutil.rmtree("libappTmp", ignore_errors=True)
         shutil.rmtree("release", ignore_errors=True)
         print("\nSnapshotHash: " + libapp_hash)
         if len(libapp_ios[1]) != 0:
             shutil.move("release.RE.zip", "release.RE.ipa")
             print("The resulting ipa file: ./release.RE.ipa")
+            ios_sign_note = (
+                "Please sign ALL embedded frameworks (Flutter.framework and App.framework) "
+                "with the same identity before signing the .app bundle\n"
+                "(note: 'codesign --deep' does not sign iOS Frameworks/ — sign each "
+                "Payload/*.app/Frameworks/*.framework explicitly, or use Sideloadly/AltStore)."
+            )
             if (
                 shorebird
                 or (
@@ -724,11 +886,13 @@ def replace_flutter_lib(
                 )
             ):
                 print(
-                    "Please sign & install the ipa file.\n\nConfigure Potatso (iOS) to use your Burp Suite proxy server.\n"
+                    ios_sign_note
+                    + "\n\nConfigure Potatso (iOS) to use your Burp Suite proxy server.\n"
                 )
             else:
                 print(
-                    "Please sign & install the ipa file\n\nConfigure Burp Suite proxy server to listen on *:8083\nProxy Tab -> Options -> Proxy Listeners -> Edit -> Binding Tab\n\nThen enable invisible proxying in Request Handling Tab\nSupport Invisible Proxying -> true\n"
+                    ios_sign_note
+                    + "\n\nConfigure Burp Suite proxy server to listen on *:8083\nProxy Tab -> Options -> Proxy Listeners -> Edit -> Binding Tab\n\nThen enable invisible proxying in Request Handling Tab\nSupport Invisible Proxying -> true\n"
                 )
         else:
             shutil.move("release.RE.zip", "release.RE.apk")

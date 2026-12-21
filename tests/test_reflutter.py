@@ -257,7 +257,7 @@ class TestReflutterCore(unittest.TestCase):
 
             captured = {}
 
-            def fake_replace(libapp_hash, arm64, arm, x64, x86, ios, *rest):
+            def fake_replace(libapp_hash, arm64, arm, x64, x86, ios, *rest, **kwargs):
                 captured["hash"] = libapp_hash
                 captured["arm64"] = arm64
                 captured["arm"] = arm
@@ -330,6 +330,82 @@ class TestReflutterCore(unittest.TestCase):
             self.assertNotIn("'src/flutter/third_party/llvm_libc':", deps)
         finally:
             os.chdir(cwd)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_issue388_ipa_repack_preserves_exec_bits_symlinks_and_strips_stale_flutter_sig(self):
+        tmp = tempfile.mkdtemp(prefix="rf_ipa_")
+        cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            h = "97ff04a728735e6b6b098bdf983faaba"
+            src_ipa = os.path.join(tmp, "orig.ipa")
+            with zipfile.ZipFile(src_ipa, "w", zipfile.ZIP_DEFLATED) as z:
+                def add_exec(name, data):
+                    zi = zipfile.ZipInfo(name)
+                    zi.create_system = 3
+                    zi.external_attr = 0o100755 << 16
+                    z.writestr(zi, data)
+
+                add_exec("Payload/Runner.app/Runner", b"RUNNER_BIN")
+                add_exec("Payload/Runner.app/Frameworks/App.framework/App", b"\x00" + h.encode() + b"\x00")
+                add_exec("Payload/Runner.app/Frameworks/Flutter.framework/Flutter", b"OLD_FLUTTER")
+                z.writestr("Payload/Runner.app/Frameworks/Flutter.framework/_CodeSignature/CodeResources", b"STALE")
+                z.writestr("Payload/Runner.app/Frameworks/App.framework/_CodeSignature/CodeResources", b"APP_SIG")
+
+                # Add a symlink inside an embedded framework (0120777)
+                sym = zipfile.ZipInfo("Payload/Runner.app/Frameworks/Foo.framework/Versions/Current")
+                sym.create_system = 3
+                sym.external_attr = 0o120777 << 16
+                z.writestr(sym, b"A")
+
+            def fake_get_lib(*args, **kwargs):
+                with open("Flutter", "wb") as f:
+                    f.write(b"NEW_PATCHED_FLUTTER")
+
+            with mock.patch.object(utils, "check_libapp_hash", return_value=(100, "03531656", False)):
+                with mock.patch.object(utils, "get_network_lib", side_effect=fake_get_lib):
+                    with self.assertRaises(SystemExit):
+                        reflutter._patch_file(src_ipa)
+
+            with zipfile.ZipFile("release.RE.ipa", "r") as z:
+                names = set(z.namelist())
+                self.assertEqual(z.read("Payload/Runner.app/Frameworks/Flutter.framework/Flutter"), b"NEW_PATCHED_FLUTTER")
+                self.assertEqual(z.read("Payload/Runner.app/Runner"), b"RUNNER_BIN")
+                # Stale Flutter _CodeSignature must be stripped; App _CodeSignature preserved
+                self.assertNotIn("Payload/Runner.app/Frameworks/Flutter.framework/_CodeSignature/CodeResources", names)
+                self.assertIn("Payload/Runner.app/Frameworks/App.framework/_CodeSignature/CodeResources", names)
+                # Executable bits (0755) preserved on Runner, App, and swapped Flutter
+                for exe in (
+                    "Payload/Runner.app/Runner",
+                    "Payload/Runner.app/Frameworks/App.framework/App",
+                    "Payload/Runner.app/Frameworks/Flutter.framework/Flutter",
+                ):
+                    mode = (z.getinfo(exe).external_attr >> 16) & 0o777
+                    self.assertEqual(mode, 0o755, f"{exe} lost 0755 permissions: {oct(mode)}")
+                # Symlink mode (0120777) preserved verbatim
+                sym_mode = (z.getinfo("Payload/Runner.app/Frameworks/Foo.framework/Versions/Current").external_attr >> 16)
+                self.assertEqual(sym_mode & 0o170000, 0o120000)
+        finally:
+            os.chdir(cwd)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_issue388_macho_is_encrypted_detection(self):
+        tmp = tempfile.mkdtemp(prefix="rf_drm_")
+        try:
+            def write_macho(name, cryptid):
+                # Minimal MH_MAGIC_64 header + 1 LC_ENCRYPTION_INFO_64 load command
+                cmd = struct.pack("<IIIIII", 0x2C, 24, 0x4000, 0x1000, cryptid, 0)
+                hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 6, 1, len(cmd), 0, 0)
+                p = os.path.join(tmp, name)
+                with open(p, "wb") as f:
+                    f.write(hdr + cmd)
+                return p
+
+            enc_p = write_macho("App_enc", 1)
+            dec_p = write_macho("App_dec", 0)
+            self.assertTrue(utils.macho_is_encrypted(enc_p))
+            self.assertFalse(utils.macho_is_encrypted(dec_p))
+        finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_f7_check_libapp_hash_includes_profile_csv(self):

@@ -34,6 +34,7 @@ def _patch_file(file_name: str):
     # apps into one package
     shutil.rmtree("release", ignore_errors=True)
     shutil.rmtree("libappTmp", ignore_errors=True)
+    source_archive = file_name
     zip_stored = False
     libapp_arm64 = "", ""
     libapp_arm = "", ""
@@ -43,43 +44,51 @@ def _patch_file(file_name: str):
     libapp_hash = ""
     global patch_dump
     global no_interact
-    with ZipFile(file_name, "r") as zip_object:
+    with ZipFile(source_archive, "r") as zip_object:
         list_of_file_names = zip_object.namelist()
-        zip_object.extractall("release")
-        for file_name in list_of_file_names:
-            if file_name.endswith("App.framework/App") or file_name.endswith(
+        for entry_name in list_of_file_names:
+            if entry_name.endswith("App.framework/App") or entry_name.endswith(
                 "FlutterApp.framework/FlutterApp"
             ):
-                zip_object.extract(file_name, "libappTmp")
-                libapp_ios = file_name, utils.elff(join("libappTmp", file_name))
+                zip_object.extract(entry_name, "libappTmp")
+                extracted_app = join("libappTmp", entry_name)
+                if utils.macho_is_encrypted(extracted_app):
+                    print(
+                        "\n[!] WARNING: "
+                        + entry_name
+                        + " appears to be FairPlay-encrypted (LC_ENCRYPTION_INFO cryptid != 0).\n"
+                        "    Decrypt App.framework/App alongside the main binary, or the app will\n"
+                        "    crash in flutter::Shell::Create when loading the Dart snapshot.\n"
+                    )
+                libapp_ios = entry_name, utils.elff(extracted_app)
                 libapp_hash = libapp_ios[1]
-            if file_name.endswith("v8a/libapp.so"):
-                if zip_object.getinfo(file_name).compress_type == zipfile.ZIP_STORED:
+            if entry_name.endswith("v8a/libapp.so"):
+                if zip_object.getinfo(entry_name).compress_type == zipfile.ZIP_STORED:
                     zip_stored = True
-                zip_object.extract(file_name, "libappTmp")
-                libapp_arm64 = file_name, utils.elff(join("libappTmp", file_name))
+                zip_object.extract(entry_name, "libappTmp")
+                libapp_arm64 = entry_name, utils.elff(join("libappTmp", entry_name))
                 libapp_hash = libapp_arm64[1]
-            if file_name.endswith("v7a/libapp.so"):
-                if zip_object.getinfo(file_name).compress_type == zipfile.ZIP_STORED:
+            if entry_name.endswith("v7a/libapp.so"):
+                if zip_object.getinfo(entry_name).compress_type == zipfile.ZIP_STORED:
                     zip_stored = True
-                zip_object.extract(file_name, "libappTmp")
-                libapp_arm = file_name, utils.elff(join("libappTmp", file_name))
+                zip_object.extract(entry_name, "libappTmp")
+                libapp_arm = entry_name, utils.elff(join("libappTmp", entry_name))
                 libapp_hash = libapp_arm[1]
-            if file_name.endswith("x86_64/libapp.so"):
-                if zip_object.getinfo(file_name).compress_type == zipfile.ZIP_STORED:
+            if entry_name.endswith("x86_64/libapp.so"):
+                if zip_object.getinfo(entry_name).compress_type == zipfile.ZIP_STORED:
                     zip_stored = True
-                zip_object.extract(file_name, "libappTmp")
-                libapp_x64 = file_name, utils.elff(join("libappTmp", file_name))
+                zip_object.extract(entry_name, "libappTmp")
+                libapp_x64 = entry_name, utils.elff(join("libappTmp", entry_name))
                 libapp_hash = libapp_x64[1]
-            if file_name.endswith("86/libapp.so"):
-                if zip_object.getinfo(file_name).compress_type == zipfile.ZIP_STORED:
+            if entry_name.endswith("86/libapp.so"):
+                if zip_object.getinfo(entry_name).compress_type == zipfile.ZIP_STORED:
                     zip_stored = True
-                zip_object.extract(file_name, "libappTmp")
-                libapp_x86 = file_name, utils.elff(join("libappTmp", file_name))
+                zip_object.extract(entry_name, "libappTmp")
+                libapp_x86 = entry_name, utils.elff(join("libappTmp", entry_name))
                 libapp_hash = libapp_x86[1]
-        zip_object.close()
         if not libapp_hash:
-            # fallback: scan extracted release/ for libapp.so or App binaries
+            # fallback: extract and scan for non-standard libapp.so or App paths
+            zip_object.extractall("release")
             candidates = (
                 glob.glob("release/**/libapp.so", recursive=True)
                 + glob.glob("release/**/App.framework/App", recursive=True)
@@ -100,6 +109,14 @@ def _patch_file(file_name: str):
                     libapp_x86 = rel, utils.elff(cand)
                     libapp_hash = libapp_x86[1] or libapp_hash
                 elif "App.framework" in cand or "FlutterApp.framework" in cand:
+                    if utils.macho_is_encrypted(cand):
+                        print(
+                            "\n[!] WARNING: "
+                            + rel
+                            + " appears to be FairPlay-encrypted (LC_ENCRYPTION_INFO cryptid != 0).\n"
+                            "    Decrypt App.framework/App alongside the main binary, or the app will\n"
+                            "    crash in flutter::Shell::Create when loading the Dart snapshot.\n"
+                        )
                     libapp_ios = rel, utils.elff(cand)
                     libapp_hash = libapp_ios[1] or libapp_hash
         is_shorebird = any(
@@ -119,6 +136,7 @@ def _patch_file(file_name: str):
             patch_dump,
             no_interact,
             is_shorebird,
+            source_archive=source_archive,
         )
 
 
