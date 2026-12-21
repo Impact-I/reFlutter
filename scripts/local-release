@@ -377,6 +377,11 @@ elif $DO_BUILD; then
     # and must be reverted before gclient can move them to the new revision
     reset_nested_repos "$GCLIENT_DIR"
     retry_gclient
+    # Different engine revisions pin different LLVM/Clang versions; stale LTO
+    # bitcode .o files in src/out/ cause ld64.lld 'Invalid record' failures when
+    # moving across revisions. Clearing out/ here preserves incremental v2->v3
+    # builds within the same commit while preventing cross-revision LTO clashes.
+    rm -rf "$ENG/src/out"
     echo "$CACHE_KEY" > "$GCLIENT_DIR"/.gclient_hash
   fi
 
