@@ -23,7 +23,7 @@ at runtime (attach mode). What you get:
 
 ### Supported engines
 
-- Android: arm64, arm32, x64 (x64 assets: Flutter >= 3.41);
+- Android: arm64, arm32, x64 (all stable releases Flutter >= 3.24, plus Shorebird);
 - iOS: arm64;
 - Release and profile builds, Stable and Beta channels — coverage is keyed
   by snapshot hash in [enginehash.csv](https://github.com/Impact-I/reFlutter/blob/main/enginehash.csv);
@@ -234,7 +234,15 @@ The engine commit for a snapshot hash resolves via `reflutter -b
 archived flutter/engine repo and built with the matching gclient layout —
 the era needs a handful of toolchain compatibility patches (dead mirror
 pins, a libcxx roll against newer macOS SDKs), all applied automatically by
-the build. Backfill past hashes with `scripts/backfill '<hash> ...'`.
+the build. Backfill past hashes with `scripts/backfill '<hash> ...'`, or
+build/publish Shorebird releases with `scripts/local-release --shorebird
+--hash <hash>` (batch via `scripts/backfill '<hash> ...' --shorebird`).
+
+Run the unit & regression test suite with:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ### Hash-list refresh
 
