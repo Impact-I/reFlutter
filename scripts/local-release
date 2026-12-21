@@ -100,14 +100,14 @@ inject_clang_wrapper() {
   local clang_dir="$GCLIENT_DIR/engine/src/flutter/buildtools/mac-arm64/clang/bin"
   for name in clang clang++; do
     local real="$clang_dir/$name"
-    if [[ -x "$real" ]] && [[ ! -f "$real.real" ]]; then
-      mv "$real" "$real.real"
+    if [[ -x "$real" ]] && { [[ -L "$real" ]] || ! grep -q "Wno-deprecated-declarations" "$real" 2>/dev/null; }; then
+      mv -f "$real" "$real.real"
       cat > "$real" << 'CLANG_WRAPPER'
 #!/bin/bash
 exec "${0}.real" "$@" -Wno-deprecated-declarations
 CLANG_WRAPPER
       chmod +x "$real"
-      say "  Wrapped $name for macOS SDK 26 compatibility"
+      say "  Wrapped $name for macOS SDK 26+ compatibility"
     fi
   done
 }
@@ -178,8 +178,41 @@ ninja_build() {
   # the framework's unit tests, whose prebuilts XCTest headers use newer
   # availability macros (visionos) unknown to older engines' pinned clang
   ninja -C "$ENG/$out_dir" "$out_file"
-  cp "$ENG/$out_dir/$out_file" "$dst" 2>/dev/null || true
+  [[ -s "$ENG/$out_dir/$out_file" ]] || die "ninja build did not produce $ENG/$out_dir/$out_file"
+  cp "$ENG/$out_dir/$out_file" "$dst"
   say "  -> $dst"
+}
+
+# ---- artifact verification ----
+# Ensure built/uploaded binaries actually embed $SNAPSHOT_HASH and match the
+# expected variant (v3 carries dump instrumentation, v2 does not). Prevents
+# stale release/ leftovers from ever being shipped under a new hash tag.
+verify_artifacts() {
+  local variant="$1"
+  local out="$2"
+  local fail=0
+  for name in Flutter libflutter_arm64.so libflutter_arm.so libflutter_x64.so; do
+    local f="$out/$name"
+    if [[ ! -s "$f" ]]; then
+      warn "ARTIFACT MISS: $f missing or empty"; fail=1; continue
+    fi
+    if ! LC_ALL=C grep -aFq "$SNAPSHOT_HASH" "$f"; then
+      warn "ARTIFACT MISMATCH: $f does not embed snapshot hash $SNAPSHOT_HASH"; fail=1
+    fi
+    if [[ "$variant" == "v3" ]]; then
+      if ! LC_ALL=C grep -aFq "reFlutter dump file" "$f"; then
+        warn "ARTIFACT MISMATCH: $f (v3) is missing dump instrumentation"; fail=1
+      fi
+    elif [[ "$variant" == "v2" ]]; then
+      if LC_ALL=C grep -aFq "reFlutter dump file" "$f"; then
+        warn "ARTIFACT MISMATCH: $f (v2) unexpectedly contains v3 dump instrumentation"; fail=1
+      fi
+    fi
+  done
+  if [[ $fail -ne 0 ]]; then
+    die "Artifact verification failed for $variant ($SNAPSHOT_HASH) — refusing to ship stale or mispatched binaries"
+  fi
+  say "Verified $variant artifacts in $out/ (hash $SNAPSHOT_HASH)"
 }
 
 # ---- main build ----
@@ -189,7 +222,6 @@ if $DO_BUILD; then
 
   # === PHASE 1: Prepare the engine source (once) ===
   say "Preparing Flutter engine source …"
-  cd "$ENGINE_DIR"
   if $SHOREBIRD; then
     # The sb CSV row only supplies the snapshot-hash override baked into
     # make_version; the source tree itself stays vanilla at the matching
@@ -199,8 +231,11 @@ if $DO_BUILD; then
     ENGINE_COMMIT="$BASE_COMMIT"
     [[ -n "$ENGINE_COMMIT" ]] || die "--shorebird requires --base <vanilla engine commit> (the Flutter version the Shorebird targets)"
   else
-    ENGINE_COMMIT="$(reflutter -b "$SNAPSHOT_HASH" | head -1)"
+    # Resolve from $REPO_ROOT so freshly-updated enginehash*.csv files are used
+    # rather than any stale copy left inside $ENGINE_DIR from a prior run.
+    ENGINE_COMMIT="$(cd "$REPO_ROOT" && reflutter -b "$SNAPSHOT_HASH" | head -1)"
   fi
+  cd "$ENGINE_DIR"
   say "Engine commit: $ENGINE_COMMIT"
   # pre-merge engines (<= 3.27, early 2025) predate the flutter/flutter +
   # flutter/engine monorepo merge: their commits live only in the archived
@@ -297,21 +332,35 @@ if $DO_BUILD; then
 
   inject_clang_wrapper
 
-  # Xcode 27 SDK TBDs carry the arm64e.x1 arch token the pinned lld cannot
+  # Xcode 27+ SDK TBDs carry the arm64e.x1 arch token the pinned lld cannot
   # parse ("unknown architecture" -> every libc symbol undefined). Keep a
-  # patched shadow copy and repoint the prebuilts/SDKs symlinks - gclient
-  # sync resets them on every revision change.
+  # patched shadow copy for the active Xcode SDKs and repoint the
+  # prebuilts/SDKs symlinks - gclient sync resets them on revision changes
+  # and Xcode updates bump the minor version (e.g. 27.0 -> 27.2 -> 27.3).
   fix_macos_sdk_tbds() {
     local shadow="$REPO_ROOT/.xcode_sdk_shadow"
     local sdk_dir="$GCLIENT_DIR/engine/src/flutter/prebuilts/SDKs"
-    for name in MacOSX27.0 iPhoneOS27.0; do
-      local platform="${name%%[0-9]*}"
-      local src="/Applications/Xcode.app/Contents/Developer/Platforms/${platform}.platform/Developer/SDKs/${name}.sdk"
-      [[ -d "$src" ]] || continue
-      if [[ ! -d "$shadow/${name}.sdk" ]]; then
-        say "Creating patched shadow SDK ${name} …"
-        /bin/cp -RH "$src" "$shadow/${name}.sdk"
-        grep -rl "arm64e\.x1-" "$shadow/${name}.sdk" --include="*.tbd" 2>/dev/null | while read -r t; do
+    local darwin_sdk="$GCLIENT_DIR/engine/src/build/mac/darwin_sdk.py"
+    local mac_src ios_src mac_base ios_base
+    mac_src="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+    ios_src="$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)"
+    mac_base="$(basename "$mac_src")"
+    ios_base="$(basename "$ios_src")"
+    # If Xcode was upgraded since the cached gclient sync, refresh prebuilts/SDKs
+    # so gn picks up the installed SDK instead of dangling old symlinks.
+    if [[ -f "$darwin_sdk" ]] && { [[ -n "$mac_base" && ! -e "$sdk_dir/$mac_base" ]] || [[ -n "$ios_base" && ! -e "$sdk_dir/$ios_base" ]]; }; then
+      say "Refreshing prebuilts/SDKs for active Xcode ($mac_base / $ios_base) …"
+      python3 "$darwin_sdk" --as-gclient-hook || true
+    fi
+    for src in "$mac_src" "$ios_src"; do
+      [[ -n "$src" && -d "$src" ]] || continue
+      local base
+      base="$(basename "$src")"
+      if [[ ! -d "$shadow/$base" ]]; then
+        say "Creating patched shadow SDK $base …"
+        mkdir -p "$shadow"
+        /bin/cp -RH "$src" "$shadow/$base"
+        grep -rl "arm64e\.x1-" "$shadow/$base" --include="*.tbd" 2>/dev/null | while read -r t; do
           sed -i '' 's/arm64e\.x1-/arm64e-/g' "$t"
         done
       fi
@@ -320,22 +369,22 @@ if $DO_BUILD; then
       # compiles UIKit-using code without clang modules) never search -
       # expose every SubFramework's Headers on the plain header path.
       # Idempotent: skips frameworks already exposed.
-      local subfws="$shadow/${name}.sdk/System/Library/SubFrameworks"
+      local subfws="$shadow/$base/System/Library/SubFrameworks"
       if [[ -d "$subfws" ]]; then
         local fw fwname
         for fw in "$subfws"/*.framework; do
           [[ -d "$fw/Headers" ]] || continue
           fwname="$(basename "$fw" .framework)"
-          if [[ ! -e "$shadow/${name}.sdk/usr/include/$fwname" ]]; then
-            mkdir -p "$shadow/${name}.sdk/usr/include/$fwname"
-            /bin/cp -R "$fw/Headers/." "$shadow/${name}.sdk/usr/include/$fwname/"
-            say "Exposed SubFramework $fwname headers in ${name}.sdk shadow"
+          if [[ ! -e "$shadow/$base/usr/include/$fwname" ]]; then
+            mkdir -p "$shadow/$base/usr/include/$fwname"
+            /bin/cp -R "$fw/Headers/." "$shadow/$base/usr/include/$fwname/"
+            say "Exposed SubFramework $fwname headers in $base shadow"
           fi
         done
       fi
-      if [[ -e "$sdk_dir/${name}.sdk" ]] && [[ "$(readlink "$sdk_dir/${name}.sdk" 2>/dev/null)" != "$shadow/${name}.sdk" ]]; then
-        ln -sfn "$shadow/${name}.sdk" "$sdk_dir/${name}.sdk"
-        say "Repointed ${name}.sdk to patched shadow"
+      if [[ -e "$sdk_dir/$base" || -L "$sdk_dir/$base" ]] && [[ "$(readlink "$sdk_dir/$base" 2>/dev/null)" != "$shadow/$base" ]]; then
+        ln -sfn "$shadow/$base" "$sdk_dir/$base"
+        say "Repointed $base to patched shadow"
       fi
     done
   }
@@ -389,6 +438,7 @@ if $DO_BUILD; then
     say ""
     say "========== BUILDING ENGINE $variant =========="
     local out="$RELEASE_DIR/$variant"
+    rm -rf "$out"
     mkdir -p "$out"
 
     # Reset tracked source files to clean gclient-synced state, then re-patch.
@@ -428,6 +478,7 @@ if $DO_BUILD; then
     ninja_build "Android x64" "src/out/android_release_x64" "lib.stripped/libflutter.so" "$out/libflutter_x64.so" \
       --android --android-cpu=x64
 
+    verify_artifacts "$variant" "$out"
     say "Engine $variant build complete — artifacts in $out/"
   }
 
@@ -465,6 +516,7 @@ if $DO_UPLOAD; then
   upload_one_variant() {
     local variant="$1"
     local out="$RELEASE_DIR/$variant"
+    verify_artifacts "$variant" "$out"
 
     say "Uploading ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH …"
     release_upload "ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH" "iOS $variant – $TAG_SUFFIX$SNAPSHOT_HASH" "$out/Flutter"
