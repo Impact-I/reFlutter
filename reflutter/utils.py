@@ -96,6 +96,10 @@ def patch_engine_verify(data: bytes) -> bytes:
     for i in range(e_shnum):
         b = e_shoff + i * e_shentsize
         sections.append((u32(b + sh_name), u32(b + sh_type), read_addr(b + sh_off), read_addr(b + sh_size)))
+    if not sections or e_shstrndx >= len(sections):
+        raise ValueError(
+            "engine ELF carries no symbol table - pattern-based patching not implemented"
+        )
     shstr_off = sections[e_shstrndx][2]
     symtab = strtab = symtab_size = None
     for name_idx, sh_type, off, size in sections:
@@ -334,7 +338,20 @@ def fetch_shorebird_engine(engine_commit: str, dest_path: str, arch: str):
         else:
             member = next(n for n in names if n.endswith("libflutter.so"))
             engine = archive.read(member)
-    patched = patch_engine_verify(engine)
+    try:
+        patched = patch_engine_verify(engine)
+    except ValueError as err:
+        if "no symbol table" not in str(err):
+            raise
+        # Older Shorebird Android artifacts ship stripped libflutter.so inside
+        # flutter.jar, while the sibling symbols.zip carries the unstripped ELF.
+        # patch_engine_verify() strips trailing symbol sections after patching.
+        sym_url = url.replace("artifacts.zip", "symbols.zip")
+        sym_raw = _urlopen_with_retry(sym_url)
+        with zipfile.ZipFile(io.BytesIO(sym_raw)) as szip:
+            member = next(n for n in szip.namelist() if n.endswith("libflutter.so"))
+            engine = szip.read(member)
+        patched = patch_engine_verify(engine)
     with open(dest_path, "wb") as f:
         f.write(patched)
     return dest_path

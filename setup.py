@@ -10,7 +10,6 @@ LONG_DESCRIPTION = open("README.md", "rt").read()
 CLASSIFIERS = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -21,7 +20,7 @@ CLASSIFIERS = [
 
 setuptools.setup(
     name="reflutter",
-    version="0.9.10",
+    version="0.9.11",
     description=SHORT_DESCRIPTION,
     long_description=LONG_DESCRIPTION,
     long_description_content_type="text/markdown",
@@ -30,7 +29,7 @@ setuptools.setup(
     url="https://github.com/Impact-I/reFlutter",
     packages=["reflutter"],
     package_data={"reflutter": ["frida.js", "patches/*"]},
-    license="GPLv3+",
+    license="GPL-3.0-or-later",
     platforms=["any"],
     keywords="distutils setuptools egg pip requirements",
     classifiers=CLASSIFIERS,

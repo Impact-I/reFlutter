@@ -511,6 +511,51 @@ class TestReflutterCore(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_fetch_shorebird_engine_android_symbols_fallback(self):
+        """Stripped Android artifacts.zip falls back to sibling symbols.zip."""
+        sym = b"_ZN4bsslL41ssl_crypto_x509_session_verify_cert_chainEPNS_10SSLSessionEPNS_13SSL_HANDSHAKEEPh"
+        unstripped_elf, off64 = _make_minimal_elf64(183, sym)
+        # Strip the ELF cleanly by running patch_engine_verify on a copy (zeros shoff/shnum)
+        stripped_elf = utils.patch_engine_verify(unstripped_elf)
+        self.assertRaises(ValueError, utils.patch_engine_verify, stripped_elf)
+
+        jar_buf = io.BytesIO()
+        with zipfile.ZipFile(jar_buf, "w") as jar:
+            jar.writestr("lib/arm64-v8a/libflutter.so", stripped_elf)
+        art_buf = io.BytesIO()
+        with zipfile.ZipFile(art_buf, "w") as az:
+            az.writestr("flutter.jar", jar_buf.getvalue())
+        sym_buf = io.BytesIO()
+        with zipfile.ZipFile(sym_buf, "w") as sz:
+            sz.writestr("libflutter.so", unstripped_elf)
+
+        seen_urls = []
+
+        def fake_fetch(url, **_kwargs):
+            seen_urls.append(url)
+            if url.endswith("artifacts.zip"):
+                return art_buf.getvalue()
+            if url.endswith("symbols.zip"):
+                return sym_buf.getvalue()
+            raise AssertionError(f"unexpected URL {url}")
+
+        tmp = tempfile.mkdtemp(prefix="rf_sb_sym_")
+        try:
+            dest = os.path.join(tmp, "libflutter_arm64.so")
+            with mock.patch.object(utils, "_urlopen_with_retry", side_effect=fake_fetch):
+                utils.fetch_shorebird_engine("deadbeef" * 5, dest, "arm64")
+            self.assertEqual(len(seen_urls), 2)
+            self.assertTrue(seen_urls[0].endswith("artifacts.zip"))
+            self.assertTrue(seen_urls[1].endswith("symbols.zip"))
+            with open(dest, "rb") as f:
+                out = f.read()
+            self.assertEqual(
+                out[off64 : off64 + len(utils.VERIFY_BYPASS_ARM64)],
+                utils.VERIFY_BYPASS_ARM64,
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

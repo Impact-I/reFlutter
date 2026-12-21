@@ -183,7 +183,11 @@ ninja_build() {
   shift 4  # now $@ contains only the platform flags for gn
 
   say "ninja: $target …"
-  "$ENG"/src/flutter/tools/gn --no-goma "$@" --runtime-mode=release
+  if "$ENG"/src/flutter/tools/gn --help 2>&1 | grep -q -- '--no-goma'; then
+    "$ENG"/src/flutter/tools/gn --no-goma "$@" --runtime-mode=release
+  else
+    "$ENG"/src/flutter/tools/gn "$@" --runtime-mode=release
+  fi
   # build ONLY the artifact we ship - the default (all) target also builds
   # the framework's unit tests, whose prebuilts XCTest headers use newer
   # availability macros (visionos) unknown to older engines' pinned clang
@@ -201,7 +205,12 @@ verify_artifacts() {
   local variant="$1"
   local out="$2"
   local fail=0
-  for name in Flutter libflutter_arm64.so libflutter_arm.so libflutter_x64.so; do
+  local names=(Flutter libflutter_arm64.so libflutter_arm.so libflutter_x64.so)
+  if $SHOREBIRD && [[ ! -e "$out/Flutter" ]]; then
+    warn "Shorebird iOS artifact not present in $out/ (verifying Android arches only)"
+    names=(libflutter_arm64.so libflutter_arm.so libflutter_x64.so)
+  fi
+  for name in "${names[@]}"; do
     local f="$out/$name"
     if [[ ! -s "$f" ]]; then
       warn "ARTIFACT MISS: $f missing or empty"; fail=1; continue
@@ -252,19 +261,18 @@ PY
   mkdir -p "$out"
 
   say "Fetching and binary-patching Shorebird engines (iOS + Android arm64/arm/x64) …"
-  python3 - "$REPO_ROOT" "$SB_ENGINE_COMMIT" "$out" <<'PY'
+  python3 - "$REPO_ROOT" "$SB_ENGINE_COMMIT" "$out" "$SNAPSHOT_HASH" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[1])
 from reflutter import utils
 
-commit, out_dir = sys.argv[2], sys.argv[3]
-targets = [
-    ("ios", "Flutter", utils.VERIFY_BYPASS_ARM64),
+commit, out_dir, snap_hash = sys.argv[2], sys.argv[3], sys.argv[4].encode()
+android_targets = [
     ("arm64", "libflutter_arm64.so", utils.VERIFY_BYPASS_ARM64),
     ("arm", "libflutter_arm.so", utils.VERIFY_BYPASS_ARM32),
     ("x64", "libflutter_x64.so", utils.VERIFY_BYPASS_X64),
 ]
-for arch, filename, bypass_bytes in targets:
+for arch, filename, bypass_bytes in android_targets:
     dest = os.path.join(out_dir, filename)
     print(f"  -> patching {arch} ({filename}) …", flush=True)
     utils.fetch_shorebird_engine(commit, dest, arch)
@@ -273,6 +281,24 @@ for arch, filename, bypass_bytes in targets:
     if bypass_bytes not in data:
         raise RuntimeError(f"bypass bytes missing from patched {dest}")
     print(f"     ok: {len(data):,} bytes", flush=True)
+
+# iOS is optional for older Shorebird revisions that lacked a dSYM or shipped a
+# mismatched iOS snapshot hash; Android still publishes cleanly in that case.
+ios_dest = os.path.join(out_dir, "Flutter")
+print("  -> patching ios (Flutter) …", flush=True)
+try:
+    utils.fetch_shorebird_engine(commit, ios_dest, "ios")
+    with open(ios_dest, "rb") as f:
+        data = f.read()
+    if utils.VERIFY_BYPASS_ARM64 not in data:
+        raise RuntimeError("bypass bytes missing from patched Flutter")
+    if snap_hash not in data:
+        raise RuntimeError(f"iOS Flutter binary does not embed snapshot hash {snap_hash.decode()}")
+    print(f"     ok: {len(data):,} bytes", flush=True)
+except Exception as err:
+    print(f"  [!] skipping iOS for {commit[:12]}: {err}", flush=True)
+    if os.path.exists(ios_dest):
+        os.remove(ios_dest)
 PY
 
   verify_artifacts "v2" "$out"
@@ -573,8 +599,12 @@ if $DO_UPLOAD; then
     local out="$RELEASE_DIR/$variant"
     verify_artifacts "$variant" "$out"
 
-    say "Uploading ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH …"
-    release_upload "ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH" "iOS $variant – $TAG_SUFFIX$SNAPSHOT_HASH" "$out/Flutter"
+    if [[ -s "$out/Flutter" ]]; then
+      say "Uploading ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH …"
+      release_upload "ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH" "iOS $variant – $TAG_SUFFIX$SNAPSHOT_HASH" "$out/Flutter"
+    else
+      warn "Skipping ios-$variant-$TAG_SUFFIX$SNAPSHOT_HASH upload (no Flutter binary in $out/)"
+    fi
 
     say "Uploading android-$variant-$TAG_SUFFIX$SNAPSHOT_HASH …"
     release_upload "android-$variant-$TAG_SUFFIX$SNAPSHOT_HASH" "Android $variant – $TAG_SUFFIX$SNAPSHOT_HASH" \
