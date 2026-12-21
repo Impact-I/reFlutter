@@ -1021,6 +1021,15 @@ def patch_source(libapp_hash: str, ver: int, patch_dump: bool, dart_version: str
             "Var('llvm_git') + '/llvm-project/libcxx' + '@' + '44079a4cc04cdeffb9cfe8067bfb3c276fb2bab0',",
             "Var('llvm_git') + '/llvm-project/libcxx' + '@' + 'bd557f6f764d1e40b62528a13b124ce740624f8f',",
         )
+        # Post-merge early monorepo (e.g. 3.29.x) pins the same old libcxxabi
+        # under 'engine/src/flutter/third_party/...'; keep llvm_libc under the
+        # matching prefix before falling back to the pre-merge 'src/flutter/...'
+        # path used by <= 3.27 engines.
+        replace_file_text(
+            _deps,
+            "'engine/src/flutter/third_party/libcxxabi':\n   Var('llvm_git') + '/llvm-project/libcxxabi' + '@' + '2ce528fb5e0f92e57c97ec3ff53b75359d33af12',",
+            "'engine/src/flutter/third_party/libcxxabi':\n   Var('llvm_git') + '/llvm-project/libcxxabi' + '@' + 'a4dda1589d37a7e4b4f7a81ebad01b1083f2e726',\n  'engine/src/flutter/third_party/llvm_libc':\n   Var('llvm_git') + '/llvm-project/libc' + '@' + '5af39a19a1ad51ce93972cdab206dcd3ff9b6afa',",
+        )
         replace_file_text(
             _deps,
             "Var('llvm_git') + '/llvm-project/libcxxabi' + '@' + '2ce528fb5e0f92e57c97ec3ff53b75359d33af12',",

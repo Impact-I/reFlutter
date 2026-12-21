@@ -314,6 +314,24 @@ class TestReflutterCore(unittest.TestCase):
             os.chdir(cwd)
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_libcxx_roll_uses_monorepo_prefix_for_post_merge_deps(self):
+        tmp = tempfile.mkdtemp(prefix="rf_deps_")
+        cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            with open("DEPS", "w") as f:
+                f.write(
+                    "  'engine/src/flutter/third_party/libcxxabi':\n"
+                    "   Var('llvm_git') + '/llvm-project/libcxxabi' + '@' + '2ce528fb5e0f92e57c97ec3ff53b75359d33af12',\n"
+                )
+            utils.patch_source("d91c0e6f35f0eb2e44124e8f42aa44a7", 550, False, "")
+            deps = open("DEPS").read()
+            self.assertIn("'engine/src/flutter/third_party/llvm_libc':", deps)
+            self.assertNotIn("'src/flutter/third_party/llvm_libc':", deps)
+        finally:
+            os.chdir(cwd)
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_f7_check_libapp_hash_includes_profile_csv(self):
         profile_hash = "aaaaaaaaaaaaaaaa1111111111111111"
         responses = {
