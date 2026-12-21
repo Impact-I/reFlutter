@@ -43,7 +43,6 @@ def load_entries(path):
                     parsed += 1
                     idx = line.find("{", end)
                 if parsed == 0:
-                    import sys
                     print("[!] skipping corrupt line: {}...".format(line[:60]), file=sys.stderr)
                 continue
             entries.append(obj)
@@ -88,11 +87,11 @@ def main():
         f.write("    print('WARNING: symbol not found, using ELF base - offsets may be wrong')\n")
         f.write("    sym = idaapi.get_imagebase()\n")
         f.write("base = sym\n")
-        f.write("symbols = {\n")
+        f.write("symbols = [\n")
         for offset, name in pairs:
-            f.write("    {}: '{}',\n".format(offset, name))
-        f.write("}\n")
-        f.write("for off, name in symbols.items():\n")
+            f.write("    ({}, '{}'),\n".format(offset, name))
+        f.write("]\n")
+        f.write("for off, name in symbols:\n")
         f.write("    idc.set_name(base + int(off, 16) if isinstance(off, str) else base + off, name)\n")
         f.write("print('named {} functions'.format(len(symbols)))\n")
 

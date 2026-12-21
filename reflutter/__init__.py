@@ -65,7 +65,7 @@ def _patch_file(file_name: str):
                 zip_object.extract(file_name, "libappTmp")
                 libapp_arm = file_name, utils.elff(join("libappTmp", file_name))
                 libapp_hash = libapp_arm[1]
-            if file_name.endswith("64/libapp.so"):
+            if file_name.endswith("x86_64/libapp.so"):
                 if zip_object.getinfo(file_name).compress_type == zipfile.ZIP_STORED:
                     zip_stored = True
                 zip_object.extract(file_name, "libappTmp")
@@ -86,23 +86,22 @@ def _patch_file(file_name: str):
                 + glob.glob("release/**/FlutterApp.framework/FlutterApp", recursive=True)
             )
             for cand in candidates:
+                rel = os.path.relpath(cand, "release")
                 if "arm64" in cand or "v8a" in cand:
-                    libapp_arm64 = cand, utils.elff(cand)
-                    libapp_hash = libapp_arm64[1]
+                    libapp_arm64 = rel, utils.elff(cand)
+                    libapp_hash = libapp_arm64[1] or libapp_hash
                 elif "armeabi" in cand or "v7a" in cand:
-                    libapp_arm = cand, utils.elff(cand)
-                    libapp_hash = libapp_arm[1]
+                    libapp_arm = rel, utils.elff(cand)
+                    libapp_hash = libapp_arm[1] or libapp_hash
                 elif "x86_64" in cand:
-                    libapp_x64 = cand, utils.elff(cand)
-                    libapp_hash = libapp_x64[1]
+                    libapp_x64 = rel, utils.elff(cand)
+                    libapp_hash = libapp_x64[1] or libapp_hash
                 elif "x86" in cand:
-                    libapp_x86 = cand, utils.elff(cand)
-                    libapp_hash = libapp_x86[1]
+                    libapp_x86 = rel, utils.elff(cand)
+                    libapp_hash = libapp_x86[1] or libapp_hash
                 elif "App.framework" in cand or "FlutterApp.framework" in cand:
-                    libapp_ios = cand, utils.elff(cand)
-                    libapp_hash = libapp_ios[1]
-                if libapp_hash:
-                    break
+                    libapp_ios = rel, utils.elff(cand)
+                    libapp_hash = libapp_ios[1] or libapp_hash
         is_shorebird = any(
             fn.endswith("flutter_assets/shorebird.yaml")
             for fn in list_of_file_names
@@ -229,7 +228,7 @@ def _build_engine(libapp_hash: str):
 
 
 def main():
-    global patch_dump, build_engine
+    global patch_dump, build_engine, no_interact
     parser = argparse.ArgumentParser(description="reflutter")
     parser.add_argument(
         "-b",

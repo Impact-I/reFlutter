@@ -166,13 +166,16 @@ reFlutter identifies these automatically (a hash found only in
 identifies a Shorebird app even when `flutter_assets/shorebird.yaml` is
 absent).
 
-**Traffic interception works like any other app** — `reflutter app.apk/ipa`
-— but with no engine build behind it: Shorebird's own engine artifact is
-fetched from their public bucket, boringssl's certificate-chain verification
-is patched to succeed unconditionally (a pure-Python ELF/Mach-O walk —
-symbol table to file offset to a per-ISA patch — after which the ~150 MB of
-shipped symbols are dropped, since Android's linker only reads program
-headers), and the app is repacked with it.
+**Traffic interception works like any other app** — `reflutter app.apk/ipa`:
+reFlutter first checks for pre-patched Shorebird release assets
+(`ios-v2-sb-<hash>` / `android-v2-sb-<hash>`) on GitHub Releases and falls
+back to downloading Shorebird's official engine artifact from their public
+bucket, binary-patching boringssl's certificate-chain verification to succeed
+unconditionally (a pure-Python ELF/Mach-O walk — symbol table to file offset
+to a per-ISA BTI-safe patch — after which the ~150 MB of shipped symbols are
+dropped, since Android's linker only reads program headers), and repacking the
+app. Maintainers can pre-build and publish Shorebird releases with
+`scripts/local-release --shorebird --hash <hash>`.
 
 **Dump mode runs at runtime instead** — our patched engines cannot run
 Shorebird snapshots (their code lives in patchable regions understood only
